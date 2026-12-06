@@ -1,0 +1,8 @@
+pyproject.toml
+requirements.txt
+setup.py
+nuwa.egg-info/PKG-INFO
+nuwa.egg-info/SOURCES.txt
+nuwa.egg-info/dependency_links.txt
+nuwa.egg-info/requires.txt
+nuwa.egg-info/top_level.txt
