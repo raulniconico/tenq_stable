@@ -316,17 +316,16 @@ def hermite_polynomials(x: torch.Tensor, deg: int) -> torch.Tensor:
     :return: torch.Tensor of shape (len(x), deg+1), each column is H_n(x)
     """
     x = x.view(-1)  # Ensure x is a 1D tensor
-    H = torch.zeros((x.shape[0], deg + 1), dtype=x.dtype, device=x.device)  # Storage for Hermite polynomials
-
-    H[:, 0] = 1
+    # columns are stacked (not written in place) so the result stays differentiable w.r.t. x
+    H = [torch.ones_like(x)]
 
     if deg > 0:
-        H[:, 1] = 2 * x
+        H.append(2 * x)
 
     for n in range(2, deg + 1):
-        H[:, n] = 2 * x * H[:, n - 1] - 2 * (n - 1) * H[:, n - 2]
+        H.append(2 * x * H[n - 1] - 2 * (n - 1) * H[n - 2])
 
-    return H
+    return torch.stack(H, dim=1)
 
 
 def chebyshev_polynomials(x: torch.Tensor, deg: int) -> torch.Tensor:
@@ -338,30 +337,26 @@ def chebyshev_polynomials(x: torch.Tensor, deg: int) -> torch.Tensor:
     :return: torch.Tensor of shape (len(x), deg+1), each column is T_n(x)
     """
     x = x.view(-1)  # Ensure x is a 1D tensor
-    T = torch.zeros((x.shape[0], deg + 1), dtype=x.dtype, device=x.device)  # Storage for Chebyshev polynomials
-
-    T[:, 0] = 1  # T_0(x) = 1
+    T = [torch.ones_like(x)]  # T_0(x) = 1
     if deg > 0:
-        T[:, 1] = x  # T_1(x) = x
+        T.append(x)  # T_1(x) = x
 
     for n in range(2, deg + 1):
-        T[:, n] = 2 * x * T[:, n - 1] - T[:, n - 2]
+        T.append(2 * x * T[n - 1] - T[n - 2])
 
-    return T  # Shape: (num_samples, deg+1)
+    return torch.stack(T, dim=1)  # Shape: (num_samples, deg+1)
 
 
 def laguerre_polynomials(x: torch.Tensor, deg: int) -> torch.Tensor:
     x = x.view(-1)
-    L = torch.zeros((x.shape[0], deg + 1), dtype=x.dtype, device=x.device)
-
-    L[:, 0] = 1
+    L = [torch.ones_like(x)]
     if deg > 0:
-        L[:, 1] = 1 - x
+        L.append(1 - x)
 
     for n in range(2, deg + 1):
-        L[:, n] = ((2 * n - 1 - x) * L[:, n - 1] - (n - 1) * L[:, n - 2]) / n
+        L.append(((2 * n - 1 - x) * L[n - 1] - (n - 1) * L[n - 2]) / n)
 
-    return L
+    return torch.stack(L, dim=1)
 
 
 class CubicHermiteSpline(nn.Module):

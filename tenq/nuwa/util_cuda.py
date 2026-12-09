@@ -822,20 +822,53 @@ static inline int grid_for(int64_t n, int threads) {
 template <typename scalar_t>
 __global__ void poly_kernel(const scalar_t* __restrict__ x, scalar_t* __restrict__ out,
                             int64_t n, int deg, int kind) {
+    using acc_t = at::opmath_type<scalar_t>;
     GRID_LOOP(i, n) {
-        const scalar_t xi = x[i];
+        const acc_t xi = static_cast<acc_t>(x[i]);
         scalar_t* o = out + i * (deg + 1);
-        scalar_t p0 = 1;
-        o[0] = p0;
+        acc_t p0 = 1;
+        o[0] = static_cast<scalar_t>(p0);
         if (deg == 0) continue;
-        scalar_t p1 = kind == POLY_HERM ? 2 * xi : (kind == POLY_CHEB ? xi : 1 - xi);
-        o[1] = p1;
+        acc_t p1 = kind == POLY_HERM ? 2 * xi : (kind == POLY_CHEB ? xi : 1 - xi);
+        o[1] = static_cast<scalar_t>(p1);
         for (int k = 2; k <= deg; ++k) {
-            scalar_t p2;
+            acc_t p2;
             if (kind == POLY_HERM)      p2 = 2 * xi * p1 - 2 * (k - 1) * p0;
             else if (kind == POLY_CHEB) p2 = 2 * xi * p1 - p0;
             else                        p2 = ((2 * k - 1 - xi) * p1 - (k - 1) * p0) / k;
-            o[k] = p2; p0 = p1; p1 = p2;
+            o[k] = static_cast<scalar_t>(p2); p0 = p1; p1 = p2;
+        }
+    }
+}
+
+// Derivatives P'_k(x), one thread per sample, from the derivative of the same recurrence:
+//   P_k = (a_k x + b_k) P_{k-1} - c_k P_{k-2}  =>  P'_k = a_k P_{k-1} + (a_k x + b_k) P'_{k-1} - c_k P'_{k-2}
+template <typename scalar_t>
+__global__ void poly_deriv_kernel(const scalar_t* __restrict__ x, scalar_t* __restrict__ out,
+                                  int64_t n, int deg, int kind) {
+    using acc_t = at::opmath_type<scalar_t>;
+    GRID_LOOP(i, n) {
+        const acc_t xi = static_cast<acc_t>(x[i]);
+        scalar_t* o = out + i * (deg + 1);
+        o[0] = scalar_t(0);
+        if (deg == 0) continue;
+        acc_t p0 = 1, p1 = kind == POLY_HERM ? 2 * xi : (kind == POLY_CHEB ? xi : 1 - xi);
+        acc_t d0 = 0, d1 = kind == POLY_HERM ? acc_t(2) : (kind == POLY_CHEB ? acc_t(1) : acc_t(-1));
+        o[1] = static_cast<scalar_t>(d1);
+        for (int k = 2; k <= deg; ++k) {
+            acc_t p2, d2;
+            if (kind == POLY_HERM) {
+                p2 = 2 * xi * p1 - 2 * (k - 1) * p0;
+                d2 = 2 * p1 + 2 * xi * d1 - 2 * (k - 1) * d0;
+            } else if (kind == POLY_CHEB) {
+                p2 = 2 * xi * p1 - p0;
+                d2 = 2 * p1 + 2 * xi * d1 - d0;
+            } else {
+                p2 = ((2 * k - 1 - xi) * p1 - (k - 1) * p0) / k;
+                d2 = (-p1 + (2 * k - 1 - xi) * d1 - (k - 1) * d0) / k;
+            }
+            o[k] = static_cast<scalar_t>(d2);
+            p0 = p1; p1 = p2; d0 = d1; d1 = d2;
         }
     }
 }
@@ -845,23 +878,24 @@ __global__ void poly_kernel(const scalar_t* __restrict__ x, scalar_t* __restrict
 template <typename scalar_t>
 __global__ void poly_eval_kernel(const scalar_t* __restrict__ x, const scalar_t* __restrict__ Uc,
                                  scalar_t* __restrict__ out, int64_t nq, int64_t m, int deg, int kind) {
+    using acc_t = at::opmath_type<scalar_t>;
     GRID_LOOP(e, nq * m) {
         const int64_t q = e / m, c = e % m;
-        const scalar_t xi = x[q];
-        scalar_t p0 = 1, acc = Uc[c];
+        const acc_t xi = static_cast<acc_t>(x[q]);
+        acc_t p0 = 1, acc = static_cast<acc_t>(Uc[c]);
         if (deg > 0) {
-            scalar_t p1 = kind == POLY_HERM ? 2 * xi : (kind == POLY_CHEB ? xi : 1 - xi);
-            acc += p1 * Uc[m + c];
+            acc_t p1 = kind == POLY_HERM ? 2 * xi : (kind == POLY_CHEB ? xi : 1 - xi);
+            acc += p1 * static_cast<acc_t>(Uc[m + c]);
             for (int k = 2; k <= deg; ++k) {
-                scalar_t p2;
+                acc_t p2;
                 if (kind == POLY_HERM)      p2 = 2 * xi * p1 - 2 * (k - 1) * p0;
                 else if (kind == POLY_CHEB) p2 = 2 * xi * p1 - p0;
                 else                        p2 = ((2 * k - 1 - xi) * p1 - (k - 1) * p0) / k;
-                acc += p2 * Uc[k * m + c];
+                acc += p2 * static_cast<acc_t>(Uc[k * m + c]);
                 p0 = p1; p1 = p2;
             }
         }
-        out[e] = acc;
+        out[e] = static_cast<scalar_t>(acc);
     }
 }
 
@@ -1030,8 +1064,26 @@ torch::Tensor polynomials_fused(torch::Tensor x, int64_t deg, int64_t kind) {
     if (n == 0) return out;
     const int threads = 256;
     auto stream = c10::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES(x.scalar_type(), "poly_kernel", [&] {
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "poly_kernel", [&] {
         poly_kernel<scalar_t><<<grid_for(n, threads), threads, 0, stream>>>(
+            x.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), n, (int)deg, (int)kind);
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor poly_derivatives_fused(torch::Tensor x, int64_t deg, int64_t kind) {
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(deg >= 0, "deg must be >= 0");
+    const c10::cuda::CUDAGuard guard(x.device());
+    x = x.reshape(-1).contiguous();
+    const int64_t n = x.numel();
+    auto out = at::empty({n, deg + 1}, x.options());
+    if (n == 0) return out;
+    const int threads = 256;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "poly_deriv_kernel", [&] {
+        poly_deriv_kernel<scalar_t><<<grid_for(n, threads), threads, 0, stream>>>(
             x.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), n, (int)deg, (int)kind);
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1060,7 +1112,7 @@ torch::Tensor poly_eval_fused(torch::Tensor quad, torch::Tensor U_c, int64_t kin
     if (nq * m == 0) return out;
     const int threads = 256;
     auto stream = c10::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES(U_c.scalar_type(), "poly_eval_kernel", [&] {
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, U_c.scalar_type(), "poly_eval_kernel", [&] {
         poly_eval_kernel<scalar_t><<<grid_for(nq * m, threads), threads, 0, stream>>>(
             x.data_ptr<scalar_t>(), U_c.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), nq, m, (int)deg, (int)kind);
     });
@@ -1131,6 +1183,7 @@ torch::Tensor hermite_eval_fused(torch::Tensor xs, torch::Tensor y, torch::Tenso
 torch::Tensor spline_derivatives_fused(torch::Tensor x, torch::Tensor y, int64_t kind);
 torch::Tensor poly_fit_fused(torch::Tensor quad, torch::Tensor U_t, int64_t deg, int64_t kind);
 torch::Tensor poly_eval_fused(torch::Tensor quad, torch::Tensor U_c, int64_t kind);
+torch::Tensor poly_derivatives_fused(torch::Tensor x, int64_t deg, int64_t kind);
 """
 
 _POLY_HERM, _POLY_CHEB, _POLY_LAGU = 0, 1, 2
@@ -1146,7 +1199,7 @@ def _get_poly_ext():
             cpp_sources=_POLY_CPP_SRC,
             cuda_sources=_POLY_CUDA_SRC,
             functions=["polynomials_fused", "hermite_eval_fused", "spline_derivatives_fused",
-                       "poly_fit_fused", "poly_eval_fused"],
+                       "poly_fit_fused", "poly_eval_fused", "poly_derivatives_fused"],
             verbose=False,
         )
     return _poly_ext
@@ -1308,6 +1361,35 @@ def construction_polynomial_cuda(U_t: torch.Tensor,
     return construction_polynomial(U_t, poly, deg, quad, dtype)
 
 
+class _PolyEvalFunction(torch.autograd.Function):
+    """
+    U_t = P(x) @ U_c with the evaluation kernel. Backward:
+      dU_c = P(x)^T G          (basis kernel + GEMM)
+      dx   = sum_k P'_k(x) (G U_c^T)[:, k]   (derivative kernel + GEMM)
+    x is 1D and already in U_c's dtype.
+    """
+
+    @staticmethod
+    def forward(ctx, x, U_c, kind):
+        ctx.save_for_backward(x, U_c)
+        ctx.kind = kind
+        return _get_poly_ext().poly_eval_fused(x, U_c, kind)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, U_c = ctx.saved_tensors
+        need_x, need_c = ctx.needs_input_grad[:2]
+        deg = U_c.shape[0] - 1
+        grad = grad.to(U_c.dtype)
+        g_x = g_c = None
+        if need_c:
+            g_c = _get_poly_ext().polynomials_fused(x, deg, ctx.kind).t() @ grad
+        if need_x:
+            dP = _get_poly_ext().poly_derivatives_fused(x, deg, ctx.kind)
+            g_x = (dP * (grad @ U_c.t())).sum(dim=1)
+        return g_x, g_c, None
+
+
 def reconstruction_polynomial_cuda(U_c,
                                    poly: str,
                                    quad,
@@ -1316,19 +1398,23 @@ def reconstruction_polynomial_cuda(U_c,
     CUDA version of reconstruction_polynomial (same arguments and output).
 
     "cheb"/"herm"/"lagu": one kernel evaluates U_t = H @ U_c directly, one
-    thread per (point, column), without building H. Spline keys call the
+    thread per (point, column), without building H. Accepts float32/64 and
+    float16/bfloat16 (math in float32). Differentiable w.r.t. U_c and quad
+    (backward uses the basis and derivative kernels). Spline keys call the
     spline module (a *Cuda class evaluates with its kernel).
-    Falls back to reconstruction_polynomial for non-CUDA or non-float32/64 U_c,
-    and when U_c requires a gradient (the kernel is not differentiable).
+    Falls back to reconstruction_polynomial for non-CUDA or non-float U_c.
 
     :param U_c: torch.Tensor (deg+1, r), or a spline module
     :param poly: str, polynomial name
     :param quad: torch.Tensor, (N,) coordinates
     :return: U_t: torch.Tensor (N, r)
     """
-    # the evaluation kernel has no backward: keep the differentiable torch path when U_c needs a gradient
-    if (poly in POLYVAL and poly in _POLY_KIND and _cuda_float(U_c)
-            and not (torch.is_grad_enabled() and U_c.requires_grad)):
-        quad = torch.as_tensor(quad)
-        return _get_poly_ext().poly_eval_fused(quad, U_c, _POLY_KIND[poly]).to(dtype=dtype)
+    if poly in POLYVAL and poly in _POLY_KIND and _cuda_float(U_c, half=True):
+        x = torch.as_tensor(quad).to(dtype=U_c.dtype, device=U_c.device).reshape(-1)
+        kind = _POLY_KIND[poly]
+        if torch.is_grad_enabled() and (U_c.requires_grad or x.requires_grad):
+            U_t = _PolyEvalFunction.apply(x, U_c, kind)
+        else:
+            U_t = _get_poly_ext().poly_eval_fused(x, U_c.contiguous(), kind)
+        return U_t.to(dtype=dtype)
     return reconstruction_polynomial(U_c, poly, quad, dtype)

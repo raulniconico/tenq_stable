@@ -10,4 +10,4 @@ __all__ = ["get_dtype", "get_device", "get_precision", "get_dtype_list",
            "HT_Btree", "HT_FBR_Optim_Btree", "HT_FBR_Optim_Btree_dist",
            "HTD", "optim"]
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"

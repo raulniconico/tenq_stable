@@ -49,7 +49,8 @@ class HTD_kernel(Kernel):
             """ root """
             if self.is_root():
                 A_predict = torch.zeros((index.numel(), 1), dtype=dtype, device=device)
-                kron_prod = torch.zeros((index.numel(), B_t.shape[0]), dtype=dtype, device=device)
+                # the kron rows are not used here: a 0-row kron_prod means none are materialised
+                kron_prod = torch.zeros((0, B_t.shape[0]), dtype=dtype, device=device)
 
                 A_predict, kron_prod = tmm(
                     index.reshape((-1,)).to(dtype=torch.int64, device=device), B_t, U_l, U_r, A_predict, kron_prod)
@@ -59,10 +60,17 @@ class HTD_kernel(Kernel):
             """ inner """
             if self.is_inner():
 
-                U_t = torch.zeros((U_l.shape[0] * U_r.shape[0], B_t.shape[1]), dtype=dtype, device=device)
-                index_inner = torch.arange(U_l.shape[0] * U_r.shape[0] * B_t.shape[1], device=device)
-                kron_prod = torch.zeros((U_l.shape[0] * U_r.shape[0], B_t.shape[0]), dtype=dtype, device=device)
-                U_t, kron_prod = tmm(index_inner, B_t, U_l, U_r, U_t, kron_prod)
+                if cuda_kernel:
+                    # every entry is needed, so (U_l (x) U_r) @ B_t is two GEMMs:
+                    # Y[a, j, t] = sum_i U_l[a, i] B_t[i*k_r + j, t];  U_t[a*n_r + x, t] = sum_j U_r[x, j] Y[a, j, t]
+                    k_l, k_r, k_0 = U_l.shape[1], U_r.shape[1], B_t.shape[1]
+                    Y = (U_l @ B_t.reshape(k_l, k_r * k_0)).reshape(U_l.shape[0], k_r, k_0)
+                    U_t = torch.einsum("xj,ajt->axt", U_r, Y).reshape(-1, k_0)
+                else:
+                    U_t = torch.zeros((U_l.shape[0] * U_r.shape[0], B_t.shape[1]), dtype=dtype, device=device)
+                    index_inner = torch.arange(U_l.shape[0] * U_r.shape[0] * B_t.shape[1], device=device)
+                    kron_prod = torch.zeros((U_l.shape[0] * U_r.shape[0], B_t.shape[0]), dtype=dtype, device=device)
+                    U_t, kron_prod = tmm(index_inner, B_t, U_l, U_r, U_t, kron_prod)
 
                 """ batch normalisation """
                 if BN:

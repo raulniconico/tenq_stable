@@ -5,7 +5,7 @@ from ..nuwa import Node, NodeTask, BNode, Btree
 
 
 __all__ = ["Btree", "BNode", "HT_Btree", "Node", "NodeTask"]
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 
 

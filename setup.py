@@ -10,7 +10,7 @@ def parse_requirements(filename):
 
 setuptools.setup(
     name="tenq",
-    version="2.0.0",
+    version="2.0.1",
     author="Zixing QIU",
     author_email="zixing.qiu.sci@gmail.com",
     packages=setuptools.find_packages(),
